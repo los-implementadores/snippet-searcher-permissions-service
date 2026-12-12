@@ -45,7 +45,7 @@ class ArchitectureTest {
   private static final List<String> FEATURES = List.of();
 
   /** Modules the features build on ({@code core/}). */
-  private static final List<String> CORE = List.of("core.shared");
+  private static final List<String> CORE = List.of("core.sharing", "core.shared");
 
   /**
    * Cross-cutting infrastructure that comes from the template. Adapters to other services or third
@@ -73,6 +73,18 @@ class ArchitectureTest {
           .because(
               "each feature can change or be removed without touching the others; what they share"
                   + " goes to core/");
+
+  @ArchTest
+  static final ArchRule ONLY_SHARING_TOUCHES_ITS_TABLES =
+      noClasses()
+          .that()
+          .resideOutsideOfPackage(module("core.sharing"))
+          .should()
+          .dependOnClassesThat()
+          .haveFullyQualifiedName(ROOT + ".core.sharing.SharingStore")
+          .because(
+              "core/sharing/ owns snippet_owner and snippet_grant: the rules of who can read what"
+                  + " live in SharingService, and everyone else goes through it");
 
   @ArchTest
   static final ArchRule CONTROLLERS_DO_NOT_USE_REPOSITORIES =
