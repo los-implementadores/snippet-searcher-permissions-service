@@ -1,0 +1,25 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:permissions;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    username: sa
+    password: ""
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://issuer.test/
+          audiences: permissions-test
+
+cors:
+  allowed-origins: http://ui.test
+
+# Tests call the dispatcher directly and read the outbox; messaging/RedisStreamsTest turns this on.
+events:
+  enabled: false
+
+# Redis is only up in the tests that start it (Testcontainers): elsewhere its health check would
+# turn /actuator/health DOWN.
+management:
+  health:
+    redis:
+      enabled: false

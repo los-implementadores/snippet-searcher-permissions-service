@@ -1,0 +1,343 @@
+# Snippet Searcher — permissions service
+
+Servicio de permisos de Snippet Searcher: es dueño de **quién puede leer cada snippet**. Sabe quién
+es el dueño de cada snippet (se entera por `snippet-saved` y `snippet-deleted` de `snippets.out`),
+guarda con quién se compartió cada uno y busca usuarios en Auth0 para elegir con quién compartir
+(US 7). Cuando se comparte un snippet publica `access-granted` en `permissions.out`, y snippets
+mantiene su propia copia de quién puede leer qué.
+
+La arquitectura y cómo se comunica con los otros servicios están en
+[snippet-searcher-infra](https://github.com/los-implementadores/snippet-searcher-infra).
+
+Stack: Java 21, Spring Boot 4.1 (con virtual threads), Gradle (Kotlin DSL), Postgres + Flyway,
+Redis Streams, JUnit 5 y Testcontainers. Mismas quality gates que el resto de los servicios:
+Spotless (google-java-format), Checkstyle y PMD con `maxWarnings = 0`, ArchUnit y un mínimo de
+cobertura con JaCoCo (ver [Cobertura](#cobertura)).
+
+Creado desde [snippet-searcher-service-template](https://github.com/los-implementadores/snippet-searcher-service-template)
+con `./scripts/init-service.sh permissions`.
+
+## Qué trae
+
+| Pieza | Dónde | Qué hace |
+|---|---|---|
+| Resource server de Auth0 | `infrastructure/auth/SecurityConfig` | Todo pide `Authorization: Bearer <jwt>` salvo `/actuator/health`. Valida firma, `iss`, `aud` y `exp`. Stateless, sin CSRF |
+| CORS | `infrastructure/auth/CorsProperties` | Orígenes permitidos por `CORS_ALLOWED_ORIGINS` (el dev server de Vite). Detrás del proxy no hace falta |
+| Correlation id | `infrastructure/observability/CorrelationIdFilter` | Lee o genera `X-Correlation-Id`, lo devuelve en la respuesta y lo pone en el MDC. Es el mismo header que usa el asset service de la cátedra |
+| Usuario en los logs | `infrastructure/observability/UserMdcFilter` | Pone el `sub` del token en el MDC (`userId`) |
+| Log por request | `infrastructure/observability/RequestLogFilter` | `GET /snippets -> 200 (12 ms)`: 5xx como error y 4xx como warning. Sin query string y sin health checks |
+| Llamadas a otros servicios | `infrastructure/http/ServiceClientFactory` | `RestClient` que reenvía el JWT del usuario y el correlation id. Timeouts: 2 s para conectar y 10 s de lectura |
+| Errores RFC 7807 | `core/shared/ApiExceptionHandler` | Las excepciones de `core/shared/` salen como `application/problem+json` (404, 403, 400, 502), igual que los errores de Spring |
+| Virtual threads | `application.yml` (`spring.threads.virtual.enabled`) | Cada request corre en un virtual thread: uno que espera (otro servicio, una API de terceros, una espera acotada) no ocupa un hilo del sistema operativo |
+| Eventos | `messaging/` | Redis Streams sin mediator: lee el `.out` de otro servicio con su consumer group y publica en el suyo por un outbox. Ver [Eventos](#eventos) |
+| Trace distribuido | `infrastructure/observability/NewRelicTracePropagation` | Lleva el trace de New Relic por los streams (`traceHeaders`). Ver [Trace distribuido](#trace-distribuido) |
+| Logs en JSON | `application-production.yml` | En la imagen de Docker cada línea es un JSON (ECS) con el MDC adentro. Localmente, texto con `[correlationId,userId]` |
+| New Relic | `newrelic/`, `Dockerfile` | El agente viene en la imagen, apagado hasta que el ambiente le pase `NEW_RELIC_AGENT_ENABLED=true` y la license key |
+| Health | Actuator | `/actuator/health`, `/actuator/health/liveness` y `/actuator/health/readiness` (para el healthcheck de Swarm) |
+| Arquitectura | `ArchitectureTest` (ArchUnit) | Las reglas de paquetes. Ver [Arquitectura](#arquitectura) |
+| Tests con Postgres y Redis reales | `Containers` (tests) | Testcontainers para lo que H2 no puede hacer. Ver [Tests](#tests) |
+| CI/CD | `.github/workflows/ci-cd.yml` | Ver [Ramas e imágenes](#ramas-e-imágenes) |
+| Git hooks | `hooks/` | El primer build configura `core.hooksPath`. pre-commit: formato, Checkstyle y PMD; pre-push: tests y mínimo de cobertura |
+| Plantillas | `.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md` | Issues como historias (Given/When/Then) y PR con Definition of Done |
+
+## Arquitectura
+
+El servicio es un monolito modular partido por dominio. Los módulos bajo
+`org.snippetsearcher.permissions` están agrupados, así el árbol muestra a qué grupo pertenece cada uno:
+
+```
+org.snippetsearcher.permissions
+├── Application
+├── feature/                 features independientes entre sí (arranca vacío)
+│   └── <feature>/
+│       ├── api/             lo que entra por HTTP: controllers, requests, responses
+│       └── messaging/       lo que entra por eventos: payloads y handlers
+├── core/                    lo que usan las features
+│   └── shared/              errores y ApiExceptionHandler
+├── messaging/               Redis Streams: consumer, dispatcher, MessageHandler y outbox
+└── infrastructure/          enganchada por configuración
+    ├── auth/                resource server y CORS
+    ├── observability/       correlation id, usuario en el MDC, log por request y trace de New Relic por los streams
+    └── http/                RestClient hacia otros servicios
+```
+
+- Features (`feature/`): cada una con su `api/`, su `messaging/` o los dos; la lógica queda en la raíz
+  de la feature.
+- Núcleo (`core/`): lo que comparten las features. Un puerto hacia algo externo (otro servicio, una
+  API de terceros) se define acá, y su adapter va en `infrastructure/`.
+- Eventos (`messaging/`): Redis Streams, ver [Eventos](#eventos). Los handlers de cada feature lo usan.
+- Infraestructura (`infrastructure/`): `auth`, `observability`, `http` y los adapters de cada servicio.
+
+Los tests replican la misma estructura. `TestEndpoints` y `Containers` quedan en la raíz.
+
+Las reglas que mantienen esa forma son tests de ArchUnit en
+[`ArchitectureTest`](src/test/java/org/snippetsearcher/permissions/ArchitectureTest.java). Si alguien
+rompe una, el build falla con el nombre de la regla, el porqué y la línea que la viola.
+
+| Regla | Por qué |
+|---|---|
+| Las features de `feature/` no dependen entre sí | Son features independientes: una se puede cambiar o sacar sin tocar las otras. Lo que comparten va a `core/` |
+| Los controllers (`*Controller`) no dependen de repositorios | Un controller solo traduce HTTP. La persistencia pasa por un servicio, que es donde viven las reglas de negocio y las transacciones |
+| `feature/` y `core/` no dependen de `infrastructure/` | La infraestructura se engancha por configuración (filtros, interceptores, beans detrás de puertos de `core/`). El dominio recibe el usuario y el correlation id de Spring, no de esos paquetes |
+| `messaging` no depende de ningún otro módulo | Es plomería genérica (streams, reintentos, outbox). Los handlers de cada módulo dependen de `messaging`, nunca al revés |
+| Los `MessageHandler` no usan repositorios de otros módulos | Un handler es un punto de entrada, como un controller: usa los servicios de dominio de los otros módulos, que son dueños de sus tablas y sus transacciones |
+| Toda clase está en el paquete raíz o en un módulo conocido | Un paquete nuevo obliga a decidir dónde va: se suma a una de las listas de `ArchitectureTest` y se le escriben sus reglas |
+
+Todavía no hay features, controllers ni handlers, así que las reglas sobre ellos dicen
+`allowEmptyShould(true)`: pasan hoy y empiezan a morder con la primera clase. Cuando el servicio ya
+las tenga, se vuelven a `allowEmptyShould(false)`, como en printscript, para que un typo en un
+paquete no deje una regla sin efecto.
+
+## Eventos
+
+Lo asincrónico va por Redis Streams, **sin mediator**: cada servicio publica en su `<servicio>.out` y
+lee los `.out` que le interesan con su propio consumer group. Es la propuesta (ADR-001) de
+[snippet-searcher-infra#1](https://github.com/los-implementadores/snippet-searcher-infra/issues/1),
+y así ya funcionan printscript y snippets.
+
+| Stream | Rol | Variable |
+|---|---|---|
+| `snippets.out` (por defecto) | Lo lee, con el consumer group `permissions` | `EVENTS_INBOUND_STREAM` |
+| `permissions.out` | Lo publica, por el outbox | `EVENTS_OUTBOUND_STREAM` |
+| `permissions.dead` | Lo publica: lo que no se pudo procesar | `EVENTS_DEAD_LETTER_STREAM` |
+
+Por ahora se lee un solo stream, como en printscript.
+
+Cada entrada tiene los campos `id`, `type`, `correlationId` y `payload` (JSON), y uno opcional,
+`traceHeaders`: los headers de distributed tracing de quien la publicó, como un objeto JSON (ver
+[Trace distribuido](#trace-distribuido)). Es el mismo sobre que usan printscript y snippets
+(`messaging/EventMessage`).
+
+**Al leer** (`InboundStreamConsumer` → `MessageDispatcher` → los `MessageHandler` del tipo):
+
+- **El consumer group se crea desde `0-0`.** La primera vez que el servicio arranca procesa todo el
+  historial del stream, así no se pierde lo que se publicó antes de que existiera.
+- **Se ignoran** (ack y se saltean, sin dead letter) los tipos sin handler: el stream es de otro
+  servicio y trae eventos que a este no le importan.
+- **Lenguaje, opcional.** Un servicio de lenguaje (como printscript) configura `events.language` y
+  además ignora los eventos cuyo `payload.language` es otro. Vacío, que es el default, procesa todo.
+- **Una sola vez por `id`.** El `id` se guarda en `processed_message` en la misma transacción que lo
+  que hacen los handlers, así que una entrega repetida se saltea.
+- **Varios handlers por tipo.** Corren todos en la misma transacción, con un solo registro en
+  `processed_message`. Si uno falla, se deshace todo y se reintenta el mensaje entero.
+- **Ack manual** después de procesar. Si el handler falla, el mensaje queda pendiente y se reintenta
+  (`XCLAIM`) cuando pasó `EVENTS_RETRY_AFTER`. Después de `EVENTS_MAX_DELIVERIES` intentos va al dead
+  letter con el `error`, el `sourceStream` y el `sourceEntryId`.
+- Un payload que no es JSON o que no pasa la validación (Bean Validation sobre el record de
+  cualquiera de sus handlers) va directo al dead letter, sin reintentos. Se validan todos antes de
+  correr ninguno.
+
+**Al publicar** (`EventPublisher`): el evento se guarda en `outbox_message` en la misma transacción
+que el cambio que lo causó, y `OutboxRelay` lo copia al stream de salida. Si la transacción hace
+rollback, el evento no sale. Se publica al menos una vez: los consumidores deduplican por `id`.
+
+**Trazabilidad.** El consumer pone el `correlationId` del evento en el MDC antes de procesarlo, y
+los eventos que se publican mientras tanto lo copian. Un evento que llega sin `correlationId` usa su
+`id`.
+
+**Migraciones.** `V1__create_outbox_message.sql` (con `trace_headers`) y
+`V2__create_processed_message.sql` son de `messaging/`. Las tablas del servicio arrancan en `V3`.
+
+### Trace distribuido
+
+El `correlationId` une los logs, pero New Relic necesita los headers de distributed tracing
+(`traceparent`, `tracestate` y `newrelic`) para unir las transacciones. Por HTTP el agente los pone y
+los lee solo. Por Redis no, así que viajan en el campo `traceHeaders` de cada entrada.
+
+- **Al publicar** (`OutboxEventPublisher`): los headers se toman dentro de la transacción que causa
+  el evento y quedan en `outbox_message.trace_headers`. `OutboxRelay` los escribe como `traceHeaders`.
+- **Al leer** (`InboundStreamConsumer`): cada mensaje es una transacción propia de New Relic,
+  llamada `Message/<type>`, que acepta los headers antes de despachar.
+- **Opcional.** Una entrada sin `traceHeaders` se procesa igual y arranca un trace nuevo. Sin agente
+  (tests, local) la API de New Relic no hace nada y el campo no se escribe.
+- **Dónde está.** `messaging/` solo conoce el puerto `TracePropagation`. La implementación con la API
+  del agente es `infrastructure/observability/NewRelicTracePropagation`.
+
+### Sumar un handler
+
+Un bean `MessageHandler<T>` por tipo de evento y módulo. Puede haber varios para el mismo tipo: el
+dispatcher los encuentra solos y los corre a todos.
+
+```java
+@Component
+class SnippetSavedHandler implements MessageHandler<SnippetSaved> {
+
+  private final EventPublisher events;
+
+  @Override public String type() { return "snippet-saved"; }
+  @Override public Class<SnippetSaved> payloadType() { return SnippetSaved.class; }
+
+  @Override
+  public void handle(SnippetSaved payload) {
+    // ... usar un servicio de dominio ...
+    events.publish("algo-paso", new AlgoPaso(payload.snippetId()));
+  }
+}
+
+record SnippetSaved(@NotNull UUID snippetId, @NotBlank String ownerId) {}
+```
+
+- El payload es un record con anotaciones de Bean Validation que declara solo los campos que usa:
+  un campo de más no rompe; uno que falta o es inválido manda el mensaje al dead letter.
+- `handle` corre dentro de la transacción del dispatcher, con el `correlationId` en el MDC. Lo que
+  publique con `EventPublisher` sale solo si la transacción hace commit.
+- Para reintentar, que tire una excepción. Si hay varios handlers para el tipo, se reintenta el
+  mensaje entero, así que cada uno tiene que poder repetirse sin romper nada.
+- Cada módulo tiene su propio record del payload: las features no dependen entre sí. Dos beans con
+  el mismo nombre de clase en dos paquetes chocan, así que cada handler tiene un nombre propio.
+- En los tests, `events.enabled` está apagado: se llama al `MessageDispatcher` con un `EventMessage`
+  y se lee `outbox_message`. `messaging/RedisStreamsTest` prueba la infraestructura con un Redis real.
+
+## Tests
+
+- **H2** para casi todo (`application-test.yml`), con `events.enabled=false`.
+- **Testcontainers** para lo que depende de Postgres o de Redis de verdad: consumer groups,
+  `ON CONFLICT`, `SKIP LOCKED`, transacciones concurrentes. `Containers` (en la raíz de los tests)
+  levanta un Redis y un Postgres compartidos la primera vez que alguien los pide:
+
+  ```java
+  @SpringBootTest
+  @ActiveProfiles("test")
+  @Testcontainers(disabledWithoutDocker = true)
+  class AlgoConPostgresTest {
+    @DynamicPropertySource
+    static void postgres(DynamicPropertyRegistry registry) {
+      Containers.postgres(registry);   // o Containers.redis(registry)
+    }
+  }
+  ```
+
+  Sin Docker esos tests se saltean. El CI corre en `ubuntu-24.04`, que trae Docker.
+
+### Cobertura
+
+`./gradlew build` (y `check`) corre `jacocoTestCoverageVerification`. Si la cobertura baja del
+mínimo, el build falla y dice cuánto dio y cuánto se pedía. El hook de pre-push y el CI corren lo
+mismo.
+
+| Métrica | Mínimo |
+|---|---|
+| Líneas | 85% |
+| Ramas | 75% |
+
+Son los mismos de printscript-service. El mínimo se sube, nunca se baja. No se miden las clases sin
+lógica propia: `Application`, los records de `@ConfigurationProperties` (`*Properties`) y
+`SchedulingConfig`.
+
+El reporte queda en `build/reports/jacoco/test/html/index.html` después de `./gradlew test`. En el
+CI se sube como el artifact `coverage-report`.
+
+## Correr local
+
+```bash
+cp .env.example .env    # completar AUTH_ISSUER_URI y AUTH_AUDIENCE
+```
+
+Con la app en la IDE o con Gradle, y la base y Redis en Docker:
+
+```bash
+docker compose up -d db redis
+./gradlew bootRun
+```
+
+O todo en Docker, igual que en los ambientes:
+
+```bash
+docker compose up --build
+```
+
+Para conseguir un token y probar con `curl`, seguí el README de
+[auth0-integration](https://github.com/austral-ingsis/auth0-integration#how-to-use) (Auth0 CLI:
+`auth0 test token`).
+
+## Variables de entorno
+
+| Variable | Default | Para qué |
+|---|---|---|
+| `AUTH_ISSUER_URI` | obligatoria | Tenant de Auth0, con `https://` y `/` final |
+| `AUTH_AUDIENCE` | obligatoria | Identifier de la API en Auth0 |
+| `DB_URL` / `DB_USER` / `DB_PASSWORD` | Postgres en `localhost:${DB_PORT}` | Base del servicio |
+| `PORT` / `DB_PORT` | `8080` / `5432` | Puertos en tu máquina, para levantar varios servicios a la vez |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Separados por coma. Vacío: ningún origen externo |
+| `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Redis de los streams |
+| `EVENTS_ENABLED` | `true` | Prende el consumer y el relay del outbox |
+| `EVENTS_INBOUND_STREAM` | `snippets.out` | Stream que lee |
+| `EVENTS_OUTBOUND_STREAM` | `permissions.out` | Stream donde publica |
+| `EVENTS_DEAD_LETTER_STREAM` | `permissions.dead` | Dead letter de lo que no se pudo procesar |
+| `EVENTS_CONSUMER_GROUP` | `permissions` | Consumer group, compartido por todas las réplicas |
+| `HOSTNAME` | `permissions` | Nombre de la réplica dentro del grupo (en Swarm, el del contenedor) |
+| `EVENTS_RETRY_AFTER` | `30s` | Cuánto espera un mensaje que falló antes de reintentarse |
+| `EVENTS_MAX_DELIVERIES` | `5` | Intentos antes de mandarlo al dead letter |
+| `EVENTS_POLL_INTERVAL_MS` | `500` | Cada cuánto lee el stream y vacía el outbox |
+| `NEW_RELIC_AGENT_ENABLED` / `NEW_RELIC_LICENSE_KEY` | `false` / vacía | Solo en la imagen de Docker |
+
+## Convenciones
+
+- **El usuario es el `sub` del token.** Se lee con `@AuthenticationPrincipal Jwt jwt` y `jwt.getSubject()`.
+  Es el mismo id en todos los servicios.
+- **Scopes vs. permisos de dominio.** El scope (`read:snippets`) se chequea en `SecurityConfig` con
+  `hasAuthority("SCOPE_read:snippets")`. Quién puede hacer qué con cada recurso (dueño, compartido)
+  se decide en el código del servicio.
+- **404 vs. 403.** Si el usuario no puede ver un recurso, la respuesta es 404, para no revelar que existe
+  (`ResourceNotFoundException`). Si lo ve pero no lo puede modificar, 403 (`ForbiddenOperationException`).
+- **Llamadas a otros servicios** con `ServiceClientFactory.create(url)`. Para APIs de terceros (como la
+  Management API de Auth0), un `RestClient.Builder` común: el token del usuario no sale de la plataforma.
+  Si un servicio falla, se envuelve en `DownstreamServiceException` (502).
+- **El schema es de Flyway.** Los cambios van en `src/main/resources/db/migration` y Hibernate solo
+  valida (`ddl-auto: validate`). Nunca se edita una migración que ya corrió.
+- **Entre servicios, eventos.** Lo sincrónico es solo lo que el usuario espera. Lo demás va por el
+  `.out` de cada servicio, publicado con `EventPublisher` (outbox), nunca escribiendo en el stream de
+  otro.
+- **Nunca loguear tokens, contraseñas ni secretos.** El correlation id y el usuario ya están en cada línea:
+  el mensaje cuenta solo qué pasó (`"snippets listed, count=0"`).
+- **Commits** con conventional commits (`feat:`, `fix:`, `chore:`, ...). Una rama `feature/*` y un PR
+  a `dev` por cambio.
+
+## Ramas e imágenes
+
+| Rama | Ambiente | Imagen |
+|---|---|---|
+| `feature/*` | — | PR a `dev`: solo build y tests |
+| `dev` | dev | `ghcr.io/los-implementadores/<repo>:dev` y `:dev-<sha>` |
+| `main` | prod | `ghcr.io/los-implementadores/<repo>:prod` y `:prod-<sha>` |
+
+Los tags con sha no cambian: sirven para volver a una versión anterior.
+
+El workflow (`.github/workflows/ci-cd.yml`) tiene dos jobs:
+
+- **Build & Test** corre `./gradlew build copyNewRelic`: compila, chequea formato, Checkstyle, PMD
+  y ArchUnit, corre los tests y aplica el mínimo de cobertura. En un push a `dev` o `main` además
+  sube como artifact (`app`) el jar (`build/libs/app.jar`) y el agente de New Relic
+  (`build/newrelic`).
+- **Publish image** (solo en push) baja ese artifact y arma la imagen con él, sin correr Gradle. El
+  Dockerfile compila en el stage `app`. El CI lo reemplaza con un build context del mismo nombre
+  (`build-contexts: app=app-build`), así que la imagen lleva el jar del mismo commit y del mismo run
+  que pasó los tests.
+
+Localmente, `docker compose up --build` sigue compilando desde el código. Para armar la imagen con un
+jar que ya compilaste, como hace el CI:
+
+```bash
+./gradlew bootJar copyNewRelic && docker build --build-context app=build -t permissions .
+```
+
+**Cache de Gradle.** `setup-gradle` guarda el Gradle User Home en el cache de GitHub Actions. Por
+defecto solo lo escribe la rama default (`main`). Acá también lo escribe `dev`
+(`cache-read-only` es falso en `main` y `dev`). Las PR lo leen de su rama base y no lo escriben. Así
+casi no se baja nada de Maven Central, que limita los requests por IP y ya devolvió 429 en los runners
+compartidos de GitHub.
+
+Las imágenes de un repo privado son privadas. Para que las VMs las bajen, en cada VM:
+`docker login ghcr.io` con un token personal con scope `read:packages`.
+
+## Lo que no trae, a propósito
+
+- **PrintScript desde GitHub Packages.** Solo lo necesita el servicio de PrintScript. GitHub Packages
+  pide credenciales aunque el paquete sea público: ver el `build.gradle.kts`, el `Dockerfile` (build
+  secrets) y el README de printscript-service.
+- **La librería de Redis Streams de la cátedra.** Está en Kotlin, su `emit` es `inline reified` (no
+  se puede llamar desde Java) y su `receiveAutoAck` pierde el mensaje si el consumer se cae a mitad
+  de camino. `messaging/` hace lo mismo con ack manual, outbox, deduplicación y dead letter.
+- **Llamadas sin usuario.** Un consumer de Redis o un job no tienen el token de nadie, así que
+  `ServiceClientFactory` no manda `Authorization`. Si tiene que llamar a otro servicio protegido,
+  necesita un token propio de Auth0 (Client Credentials).

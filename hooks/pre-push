@@ -1,0 +1,13 @@
+#!/bin/sh
+# Pre-push hook: runs the tests and checks the coverage minimum before pushing.
+# Bypass with: git push --no-verify
+
+echo "🧪 Running tests and coverage check before push..."
+
+./gradlew test jacocoTestCoverageVerification --quiet
+if [ $? -ne 0 ]; then
+    echo "❌ Tests failed or coverage is below the minimum. Push aborted."
+    exit 1
+fi
+
+echo "✅ All tests passed. Pushing..."
