@@ -61,6 +61,12 @@ events:
   max-deliveries: ${EVENTS_MAX_DELIVERIES:5}
   poll-interval-ms: ${EVENTS_POLL_INTERVAL_MS:500}
 
+# Read-your-writes when sharing (feature/sharing/ShareRequests): a snippet that is not registered
+# yet waits for its snippet-saved, looking every interval, up to the timeout. Then it is a 404.
+sharing:
+  owner-wait-timeout: ${SHARING_OWNER_WAIT_TIMEOUT:2s}
+  owner-wait-interval: ${SHARING_OWNER_WAIT_INTERVAL:100ms}
+
 cors:
   allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
 

@@ -49,8 +49,10 @@ El servicio es un monolito modular partido por dominio. Los módulos bajo
 org.snippetsearcher.permissions
 ├── Application
 ├── feature/                 features independientes entre sí
-│   └── ownership/
-│       └── messaging/       SnippetSaved, SnippetDeleted y sus handlers: registran al dueño y el tombstone
+│   ├── ownership/
+│   │   └── messaging/       SnippetSaved, SnippetDeleted y sus handlers: registran al dueño y el tombstone
+│   └── sharing/             ShareRequests: compartir con la espera de read-your-writes
+│       └── api/             ShareController (POST /shares), request y response
 ├── core/                    lo que usan las features
 │   ├── sharing/             quién es dueño de cada snippet y con quién se compartió (SharingService)
 │   └── shared/              errores y ApiExceptionHandler
@@ -88,6 +90,44 @@ Todavía no hay features, controllers ni handlers, así que las reglas sobre ell
 `allowEmptyShould(true)`: pasan hoy y empiezan a morder con la primera clase. Cuando el servicio ya
 las tenga, se vuelven a `allowEmptyShould(false)`, como en printscript, para que un typo en un
 paquete no deje una regla sin efecto.
+
+## API
+
+Todo pide `Authorization: Bearer <jwt>`. Los errores salen en RFC 7807 (`application/problem+json`).
+Detrás del proxy, las rutas llevan el prefijo `/api/permissions`.
+
+### `POST /shares`
+
+Comparte un snippet para lectura (US 7). Solo el dueño puede compartir.
+
+```http
+POST /shares
+{"snippetId": "4f2a…", "userId": "auth0|abc"}
+
+201 Created
+{"snippetId": "4f2a…", "userId": "auth0|abc", "grantedAt": "2026-12-12T16:00:00.123456Z"}
+```
+
+- **Idempotente.** La primera vez responde `201`; las siguientes, `200` con el mismo cuerpo. No se
+  crea otro grant ni se publica otro `access-granted`.
+- **400** si el body es inválido (falta `snippetId` o `userId`, o `snippetId` no es un UUID) o si
+  quien llama se lo comparte a sí mismo.
+- **403** si quien llama puede ver el snippet (se lo compartieron) pero no es el dueño.
+- **404** si quien llama no puede verlo, o si el snippet no existe o está borrado: no se revela que
+  existe.
+- **401** sin token.
+- **Read-your-writes.** Si el snippet todavía no está registrado (su `snippet-saved` no se procesó),
+  espera hasta `SHARING_OWNER_WAIT_TIMEOUT` mirando cada `SHARING_OWNER_WAIT_INTERVAL`. Si aparece,
+  comparte; si no, `404`. Un snippet borrado da `404` sin esperar. La espera no retiene una
+  conexión de la base ni un hilo del sistema operativo (virtual threads). Cada espera deja la línea
+  `waited for owner registration, snippetId=…, waitedMs=…` y suma al timer `sharing.owner.wait`
+  (tag `outcome`: `registered` o `timeout`).
+- **Consistencia eventual.** El usuario con quien se compartió lo ve en snippets un momento después
+  del `201`, cuando snippets procesa `access-granted`.
+- No se valida contra Auth0 que `userId` exista: la UI lo elige de la búsqueda, y un grant a un id
+  inexistente no da acceso a nadie.
+- La UI espera que `shareSnippet` devuelva el snippet: el adapter de la UI lo vuelve a pedir a
+  snippets después del `201`. Este servicio no conoce los datos del snippet.
 
 ## Eventos
 
@@ -281,6 +321,8 @@ Para conseguir un token y probar con `curl`, seguí el README de
 | `EVENTS_RETRY_AFTER` | `30s` | Cuánto espera un mensaje que falló antes de reintentarse |
 | `EVENTS_MAX_DELIVERIES` | `5` | Intentos antes de mandarlo al dead letter |
 | `EVENTS_POLL_INTERVAL_MS` | `500` | Cada cuánto lee el stream y vacía el outbox |
+| `SHARING_OWNER_WAIT_TIMEOUT` | `2s` | Cuánto espera un `POST /shares` el `snippet-saved` de un snippet que todavía no está registrado, antes de responder 404 |
+| `SHARING_OWNER_WAIT_INTERVAL` | `100ms` | Cada cuánto mira la tabla de dueños mientras espera |
 | `NEW_RELIC_AGENT_ENABLED` / `NEW_RELIC_LICENSE_KEY` | `false` / vacía | Solo en la imagen de Docker |
 
 ## Convenciones
