@@ -53,6 +53,7 @@ org.snippetsearcher.permissions
 │       ├── api/             lo que entra por HTTP: controllers, requests, responses
 │       └── messaging/       lo que entra por eventos: payloads y handlers
 ├── core/                    lo que usan las features
+│   ├── sharing/             quién es dueño de cada snippet y con quién se compartió (SharingService)
 │   └── shared/              errores y ApiExceptionHandler
 ├── messaging/               Redis Streams: consumer, dispatcher, MessageHandler y outbox
 └── infrastructure/          enganchada por configuración
@@ -76,6 +77,7 @@ rompe una, el build falla con el nombre de la regla, el porqué y la línea que 
 
 | Regla | Por qué |
 |---|---|
+| Solo `core/sharing` usa `SharingStore` | `core/sharing/` es dueño de `snippet_owner` y `snippet_grant`: las reglas de quién puede leer qué viven en `SharingService`, y todos pasan por él |
 | Las features de `feature/` no dependen entre sí | Son features independientes: una se puede cambiar o sacar sin tocar las otras. Lo que comparten va a `core/` |
 | Los controllers (`*Controller`) no dependen de repositorios | Un controller solo traduce HTTP. La persistencia pasa por un servicio, que es donde viven las reglas de negocio y las transacciones |
 | `feature/` y `core/` no dependen de `infrastructure/` | La infraestructura se engancha por configuración (filtros, interceptores, beans detrás de puertos de `core/`). El dominio recibe el usuario y el correlation id de Spring, no de esos paquetes |
@@ -136,7 +138,9 @@ los eventos que se publican mientras tanto lo copian. Un evento que llega sin `c
 `id`.
 
 **Migraciones.** `V1__create_outbox_message.sql` (con `trace_headers`) y
-`V2__create_processed_message.sql` son de `messaging/`. Las tablas del servicio arrancan en `V3`.
+`V2__create_processed_message.sql` son de `messaging/`. Las del servicio son `V3__create_snippet_owner.sql`
+(dueño de cada snippet, con `deleted_at` como tombstone) y `V4__create_snippet_grant.sql` (con quién
+se compartió, con clave `(snippet_id, user_id)`).
 
 ### Trace distribuido
 
