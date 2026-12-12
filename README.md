@@ -48,10 +48,9 @@ El servicio es un monolito modular partido por dominio. Los módulos bajo
 ```
 org.snippetsearcher.permissions
 ├── Application
-├── feature/                 features independientes entre sí (arranca vacío)
-│   └── <feature>/
-│       ├── api/             lo que entra por HTTP: controllers, requests, responses
-│       └── messaging/       lo que entra por eventos: payloads y handlers
+├── feature/                 features independientes entre sí
+│   └── ownership/
+│       └── messaging/       SnippetSaved, SnippetDeleted y sus handlers: registran al dueño y el tombstone
 ├── core/                    lo que usan las features
 │   ├── sharing/             quién es dueño de cada snippet y con quién se compartió (SharingService)
 │   └── shared/              errores y ApiExceptionHandler
@@ -104,6 +103,15 @@ y así ya funcionan printscript y snippets.
 | `permissions.dead` | Lo publica: lo que no se pudo procesar | `EVENTS_DEAD_LETTER_STREAM` |
 
 Por ahora se lee un solo stream, como en printscript.
+
+| Tipo | Payload | Qué hace este servicio |
+|---|---|---|
+| `snippet-saved` (entrante) | `{snippetId, ownerId, ...}`: trae más campos, que no se usan | Registra al dueño si el snippet no existía. Si ya existía, no hace nada. Si llega con otro `ownerId`, lo loguea como error y no lo cambia. Si el snippet tiene tombstone, sigue borrado |
+| `snippet-deleted` (entrante) | `{snippetId, ownerId}` | Marca el tombstone y borra los grants del snippet |
+| Cualquier otro de `snippets.out` | — | Ack y se ignora, sin dead letter |
+
+Los handlers están en `feature/ownership/messaging/` y usan `core/sharing/SharingService`. Un
+`snippetId` que no es un UUID o un `ownerId` vacío mandan el mensaje directo a `permissions.dead`.
 
 Cada entrada tiene los campos `id`, `type`, `correlationId` y `payload` (JSON), y uno opcional,
 `traceHeaders`: los headers de distributed tracing de quien la publicó, como un objeto JSON (ver

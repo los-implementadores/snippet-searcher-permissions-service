@@ -25,11 +25,10 @@ import org.springframework.data.repository.Repository;
  * because} why it exists, so a failing build explains itself. The README ("Arquitectura") lists
  * them too.
  *
- * <p>The service starts with no features, controllers or message handlers, so some rules have
- * nothing to check yet. ArchUnit fails a rule whose {@code that()} matches no class, to catch a
- * typo in a package name. Those rules say {@code allowEmptyShould(true)}: they have to pass today
- * and start biting as soon as the first feature, controller or handler shows up. Once the service
- * has them, switch them back to {@code allowEmptyShould(false)}, as printscript does.
+ * <p>ArchUnit fails a rule whose {@code that()} matches no class, to catch a typo in a package
+ * name. The rules about features and handlers say {@code allowEmptyShould(false)}, as printscript
+ * does. The one about controllers says {@code allowEmptyShould(true)} until the first controller
+ * shows up.
  */
 @AnalyzeClasses(
     packagesOf = Application.class,
@@ -40,9 +39,10 @@ class ArchitectureTest {
 
   /**
    * Domain features ({@code feature/}): each one is entered by HTTP ({@code api/}), by events
-   * ({@code messaging/}), or both. None yet.
+   * ({@code messaging/}), or both. {@code ownership}: learns who owns each snippet from the
+   * snippets service's events.
    */
-  private static final List<String> FEATURES = List.of();
+  private static final List<String> FEATURES = List.of("feature.ownership");
 
   /** Modules the features build on ({@code core/}). */
   private static final List<String> CORE = List.of("core.sharing", "core.shared");
@@ -68,7 +68,7 @@ class ArchitectureTest {
           .matching(ROOT + ".feature.(*)..")
           .should()
           .notDependOnEachOther()
-          .allowEmptyShould(true)
+          .allowEmptyShould(false)
           .as("features should not depend on each other")
           .because(
               "each feature can change or be removed without touching the others; what they share"
@@ -132,7 +132,7 @@ class ArchitectureTest {
           .that()
           .implement(MessageHandler.class)
           .should(notDependOnRepositoriesOfOtherModules())
-          .allowEmptyShould(true)
+          .allowEmptyShould(false)
           .because(
               "a message handler, like a controller, is an entry point: it uses the domain"
                   + " services of other modules, which own their tables and transactions");
