@@ -51,16 +51,20 @@ org.snippetsearcher.permissions
 ├── feature/                 features independientes entre sí
 │   ├── ownership/
 │   │   └── messaging/       SnippetSaved, SnippetDeleted y sus handlers: registran al dueño y el tombstone
-│   └── sharing/             ShareRequests: compartir con la espera de read-your-writes
-│       └── api/             ShareController (POST /shares), request y response
+│   ├── sharing/             ShareRequests: compartir con la espera de read-your-writes
+│   │   └── api/             ShareController (POST /shares), request y response
+│   └── users/
+│       └── api/             UserController (GET /users): buscar con quién compartir
 ├── core/                    lo que usan las features
 │   ├── sharing/             quién es dueño de cada snippet y con quién se compartió (SharingService)
+│   ├── users/               UserDirectory: el puerto para buscar usuarios (viven en Auth0)
 │   └── shared/              errores y ApiExceptionHandler
 ├── messaging/               Redis Streams: consumer, dispatcher, MessageHandler y outbox
 └── infrastructure/          enganchada por configuración
     ├── auth/                resource server y CORS
     ├── observability/       correlation id, usuario en el MDC, log por request y trace de New Relic por los streams
-    └── http/                RestClient hacia otros servicios
+    ├── http/                RestClient hacia otros servicios
+    └── auth0/               UserDirectory sobre la Management API de Auth0, con el token y las búsquedas cacheados
 ```
 
 - Features (`feature/`): cada una con su `api/`, su `messaging/` o los dos; la lógica queda en la raíz
@@ -79,6 +83,7 @@ rompe una, el build falla con el nombre de la regla, el porqué y la línea que 
 | Regla | Por qué |
 |---|---|
 | Solo `core/sharing` usa `SharingStore` | `core/sharing/` es dueño de `snippet_owner` y `snippet_grant`: las reglas de quién puede leer qué viven en `SharingService`, y todos pasan por él |
+| Solo `infrastructure/auth0` conoce Auth0 | La búsqueda pasa por el puerto `UserDirectory` de `core/users/`: la Management API, su token y sus caches quedan en el adapter |
 | Las features de `feature/` no dependen entre sí | Son features independientes: una se puede cambiar o sacar sin tocar las otras. Lo que comparten va a `core/` |
 | Los controllers (`*Controller`) no dependen de repositorios | Un controller solo traduce HTTP. La persistencia pasa por un servicio, que es donde viven las reglas de negocio y las transacciones |
 | `feature/` y `core/` no dependen de `infrastructure/` | La infraestructura se engancha por configuración (filtros, interceptores, beans detrás de puertos de `core/`). El dominio recibe el usuario y el correlation id de Spring, no de esos paquetes |
@@ -86,15 +91,39 @@ rompe una, el build falla con el nombre de la regla, el porqué y la línea que 
 | Los `MessageHandler` no usan repositorios de otros módulos | Un handler es un punto de entrada, como un controller: usa los servicios de dominio de los otros módulos, que son dueños de sus tablas y sus transacciones |
 | Toda clase está en el paquete raíz o en un módulo conocido | Un paquete nuevo obliga a decidir dónde va: se suma a una de las listas de `ArchitectureTest` y se le escriben sus reglas |
 
-Todavía no hay features, controllers ni handlers, así que las reglas sobre ellos dicen
-`allowEmptyShould(true)`: pasan hoy y empiezan a morder con la primera clase. Cuando el servicio ya
-las tenga, se vuelven a `allowEmptyShould(false)`, como en printscript, para que un typo en un
-paquete no deje una regla sin efecto.
+Las reglas sobre features, controllers y handlers dicen `allowEmptyShould(false)`, como en
+printscript: un typo en un paquete hace fallar la regla en vez de dejarla sin efecto.
 
 ## API
 
 Todo pide `Authorization: Bearer <jwt>`. Los errores salen en RFC 7807 (`application/problem+json`).
 Detrás del proxy, las rutas llevan el prefijo `/api/permissions`.
+
+### `GET /users?name=<texto>&page=<n>&page_size=<n>`
+
+Busca usuarios para compartir: la lista que se filtra mientras se escribe (US 7).
+
+```http
+GET /users?name=an&page=0&page_size=5
+
+200 OK
+{"page": 0, "page_size": 5, "count": 2, "users": [{"id": "auth0|abc", "name": "Ana Pérez"}, …]}
+```
+
+- Los campos son los de `PaginatedUsers` y `User` de la UI. `count` es el total de coincidencias,
+  no solo las de la página.
+- `name` busca por **prefijo** del nombre y no distingue mayúsculas. Vacío o ausente: la primera
+  página de todos los usuarios. Hasta 100 caracteres.
+- `page` arranca en 0 (default 0). `page_size` va de 1 a 50 (default 10). Fuera de eso, `400`.
+- Quien llama **no aparece** en los resultados.
+- Solo `id` (el `sub`) y `name`. Ningún otro dato del perfil.
+- Auth0 pagina solo las primeras 1000 coincidencias: una página más allá es un `400` ("refine the
+  name").
+- **502** si Auth0 falla, no responde o devuelve `429` (rate limit). No se reintenta en el mismo
+  request.
+- Las respuestas se cachean 30 s (`USERS_SEARCH_CACHE_TTL`) por texto, usuario y página: un usuario
+  recién creado o renombrado puede tardar eso, más lo que tarde el índice de Auth0, en aparecer.
+  Ver [Auth0](#auth0).
 
 ### `POST /shares`
 
@@ -128,6 +157,44 @@ POST /shares
   inexistente no da acceso a nadie.
 - La UI espera que `shareSnippet` devuelva el snippet: el adapter de la UI lo vuelve a pedir a
   snippets después del `201`. Este servicio no conoce los datos del snippet.
+
+## Auth0
+
+La búsqueda de usuarios usa la **Management API** de Auth0 (`GET /api/v2/users`), desde
+`infrastructure/auth0/`, detrás del puerto `UserDirectory`.
+
+- **Credenciales propias.** Una aplicación Machine-to-Machine con el scope `read:users`, por Client
+  Credentials. El token del usuario nunca sale de la plataforma: el cliente se arma con un
+  `RestClient.Builder` común, no con `ServiceClientFactory`.
+- **Token cacheado.** Se pide uno nuevo solo cuando el actual está por vencer: usa el `expires_in`
+  de la respuesta (24 h por defecto) menos `AUTH0_MANAGEMENT_TOKEN_RENEWAL_MARGIN` (5 min). Si Auth0
+  rechaza el token (`401`), se descarta y la próxima búsqueda pide otro.
+- **Búsquedas cacheadas** 30 s por texto, usuario que llama y página. La UI además hace debounce.
+- **Query** (`search_engine=v3`, `include_totals=true`, `fields=user_id,name`,
+  `include_fields=true`, `page`, `per_page`):
+  - `q=name:<texto>* AND NOT user_id:"<sub de quien llama>"`. Sin texto, solo
+    `NOT user_id:"<sub>"`.
+  - Prefijo y no sufijo: un comodín al principio necesita al menos 3 caracteres.
+  - Lo que escribe el usuario se escapa: los caracteres especiales de Lucene llevan `\`, los
+    espacios también (`ana p` es un solo prefijo), y `<` y `>`, que no se pueden escapar, se sacan.
+  - Sacar a quien llama en la query (y no después) deja bien `count` y la paginación.
+  - El query string va codificado en la URL (`*` sale como `%2A`, el espacio como `%20`); Auth0 lo
+    decodifica antes de buscar.
+- **Mayúsculas.** Según la documentación de Auth0, `name` es un campo normalizado y la búsqueda no
+  distingue mayúsculas. **Falta probarlo una vez contra el tenant real** (ver el checklist del PR de
+  la fase 6).
+- **Límites de Auth0:**
+  - La búsqueda es eventualmente consistente: un usuario recién creado puede tardar en aparecer.
+  - Pagina solo las primeras 1000 coincidencias.
+  - Rate limits por tenant, más bajos de lo que parecen: de ahí los dos caches.
+  - Si la búsqueda tarda más de 2 s, Auth0 responde `503`, que acá es un `502`.
+- **A quién muestra.** Devuelve a todos los usuarios del tenant. Está bien si el tenant es solo de
+  esta plataforma; si se comparte con otra app, cualquiera que esté logueado vería a sus usuarios.
+  **Falta confirmarlo** (checklist del PR de la fase 6).
+- **`name` puede ser el email.** Para los usuarios de usuario y contraseña que no cargaron un nombre,
+  Auth0 completa `name` con el email. La búsqueda devuelve solo `name`, pero en ese caso es el email.
+- En los tests, `FakeManagementApi` (en la raíz de los tests) hace de Management API en un puerto
+  local. Los tests nunca le pegan al tenant real.
 
 ## Eventos
 
@@ -282,7 +349,7 @@ CI se sube como el artifact `coverage-report`.
 ## Correr local
 
 ```bash
-cp .env.example .env    # completar AUTH_ISSUER_URI y AUTH_AUDIENCE
+cp .env.example .env    # completar AUTH_ISSUER_URI, AUTH_AUDIENCE y AUTH0_MANAGEMENT_*
 ```
 
 Con la app en la IDE o con Gradle, y la base y Redis en Docker:
@@ -323,6 +390,11 @@ Para conseguir un token y probar con `curl`, seguí el README de
 | `EVENTS_POLL_INTERVAL_MS` | `500` | Cada cuánto lee el stream y vacía el outbox |
 | `SHARING_OWNER_WAIT_TIMEOUT` | `2s` | Cuánto espera un `POST /shares` el `snippet-saved` de un snippet que todavía no está registrado, antes de responder 404 |
 | `SHARING_OWNER_WAIT_INTERVAL` | `100ms` | Cada cuánto mira la tabla de dueños mientras espera |
+| `AUTH0_MANAGEMENT_URL` | obligatoria | Tenant de Auth0 para la Management API, con `https://` y sin `/` final: `https://<tenant>.us.auth0.com` |
+| `AUTH0_MANAGEMENT_CLIENT_ID` / `AUTH0_MANAGEMENT_CLIENT_SECRET` | obligatorias | La aplicación Machine-to-Machine con `read:users`. El secret nunca va al repo |
+| `AUTH0_MANAGEMENT_AUDIENCE` | `${AUTH0_MANAGEMENT_URL}/api/v2/` | Identifier de la Management API. Cambia solo si el tenant usa un dominio propio |
+| `AUTH0_MANAGEMENT_TOKEN_RENEWAL_MARGIN` | `5m` | Cuánto antes de que venza se renueva el token |
+| `USERS_SEARCH_CACHE_TTL` | `30s` | Cuánto se reusa la respuesta de una búsqueda |
 | `NEW_RELIC_AGENT_ENABLED` / `NEW_RELIC_LICENSE_KEY` | `false` / vacía | Solo en la imagen de Docker |
 
 ## Convenciones

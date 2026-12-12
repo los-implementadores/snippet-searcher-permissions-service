@@ -67,6 +67,18 @@ sharing:
   owner-wait-timeout: ${SHARING_OWNER_WAIT_TIMEOUT:2s}
   owner-wait-interval: ${SHARING_OWNER_WAIT_INTERVAL:100ms}
 
+# User search (GET /users) on Auth0's Management API, with this service's own Machine-to-Machine
+# application (scope read:users). See infrastructure/auth0/ and the README ("Auth0").
+auth0:
+  management:
+    # The tenant, with scheme and without a trailing slash: https://<tenant>.us.auth0.com
+    url: ${AUTH0_MANAGEMENT_URL}
+    client-id: ${AUTH0_MANAGEMENT_CLIENT_ID}
+    client-secret: ${AUTH0_MANAGEMENT_CLIENT_SECRET}
+    audience: ${AUTH0_MANAGEMENT_AUDIENCE:${AUTH0_MANAGEMENT_URL}/api/v2/}
+    token-renewal-margin: ${AUTH0_MANAGEMENT_TOKEN_RENEWAL_MARGIN:5m}
+    search-cache-ttl: ${USERS_SEARCH_CACHE_TTL:30s}
+
 cors:
   allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
 

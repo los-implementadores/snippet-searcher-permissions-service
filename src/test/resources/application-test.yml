@@ -13,6 +13,14 @@ spring:
 cors:
   allowed-origins: http://ui.test
 
+# Nothing listens here: the tests that search users point it at FakeManagementApi.
+auth0:
+  management:
+    url: http://auth0.invalid
+    client-id: permissions-test
+    client-secret: test-secret
+    audience: http://auth0.invalid/api/v2/
+
 # Tests call the dispatcher directly and read the outbox; messaging/RedisStreamsTest turns this on.
 events:
   enabled: false
