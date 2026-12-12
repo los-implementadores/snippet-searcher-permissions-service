@@ -26,9 +26,7 @@ import org.springframework.data.repository.Repository;
  * them too.
  *
  * <p>ArchUnit fails a rule whose {@code that()} matches no class, to catch a typo in a package
- * name. The rules about features and handlers say {@code allowEmptyShould(false)}, as printscript
- * does. The one about controllers says {@code allowEmptyShould(true)} until the first controller
- * shows up.
+ * name. Every rule says {@code allowEmptyShould(false)}, as printscript does.
  */
 @AnalyzeClasses(
     packagesOf = Application.class,
@@ -40,9 +38,10 @@ class ArchitectureTest {
   /**
    * Domain features ({@code feature/}): each one is entered by HTTP ({@code api/}), by events
    * ({@code messaging/}), or both. {@code ownership}: learns who owns each snippet from the
-   * snippets service's events.
+   * snippets service's events. {@code sharing}: {@code POST /shares}, with the read-your-writes
+   * wait.
    */
-  private static final List<String> FEATURES = List.of("feature.ownership");
+  private static final List<String> FEATURES = List.of("feature.ownership", "feature.sharing");
 
   /** Modules the features build on ({@code core/}). */
   private static final List<String> CORE = List.of("core.sharing", "core.shared");
@@ -95,7 +94,7 @@ class ArchitectureTest {
           .dependOnClassesThat(
               assignableTo(Repository.class)
                   .or(annotatedWith(org.springframework.stereotype.Repository.class)))
-          .allowEmptyShould(true)
+          .allowEmptyShould(false)
           .because(
               "a controller only translates HTTP; persistence goes through a service, where the"
                   + " business rules and transactions live");
