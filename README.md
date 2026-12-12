@@ -216,6 +216,7 @@ Por ahora se lee un solo stream, como en printscript.
 | `snippet-saved` (entrante) | `{snippetId, ownerId, ...}`: trae más campos, que no se usan | Registra al dueño si el snippet no existía. Si ya existía, no hace nada. Si llega con otro `ownerId`, lo loguea como error y no lo cambia. Si el snippet tiene tombstone, sigue borrado |
 | `snippet-deleted` (entrante) | `{snippetId, ownerId}` | Marca el tombstone y borra los grants del snippet |
 | Cualquier otro de `snippets.out` | — | Ack y se ignora, sin dead letter |
+| `access-granted` (saliente, a `permissions.out`) | `{snippetId, userId}`, **exactamente con esas claves**: snippets lo lee así | Se publica por el outbox al crear un grant nuevo (`POST /shares` que responde `201`). Compartir otra vez no lo vuelve a publicar |
 
 Los handlers están en `feature/ownership/messaging/` y usan `core/sharing/SharingService`. Un
 `snippetId` que no es un UUID o un `ownerId` vacío mandan el mensaje directo a `permissions.dead`.
@@ -346,6 +347,44 @@ lógica propia: `Application`, los records de `@ConfigurationProperties` (`*Prop
 El reporte queda en `build/reports/jacoco/test/html/index.html` después de `./gradlew test`. En el
 CI se sube como el artifact `coverage-report`.
 
+## Límites conocidos
+
+- **Consistencia eventual hacia snippets.** El usuario con quien se compartió ve el snippet un
+  momento después del `201`, cuando snippets procesa `access-granted`. Es a propósito: ningún `GET`
+  de snippets depende de que este servicio esté arriba.
+- **Read-your-writes al compartir.** Este servicio se entera del dueño por `snippet-saved`. Un
+  `POST /shares` de un snippet recién creado puede esperar hasta `SHARING_OWNER_WAIT_TIMEOUT` (2 s)
+  a que llegue; si no llega, `404`. Si en New Relic crece `sharing.owner.wait` o aparecen muchas
+  líneas `waited for owner registration`, el consumer de `snippets.out` se está atrasando.
+- **Auth0** (ver [Auth0](#auth0)): la búsqueda es eventualmente consistente, pagina solo las primeras
+  1000 coincidencias, tiene rate limits por tenant y devuelve a todos los usuarios del tenant.
+- **Sin revocar.** La US 7 es compartir para lectura: no hay `DELETE /shares`. Si algún día se
+  revoca, el contrato sería `access-revoked {snippetId, userId}` y snippets tendría que consumirlo:
+  se acuerda antes.
+- **Backfill.** El consumer group se crea desde `0-0`, así que un permissions recién levantado
+  reconstruye los dueños leyendo todo `snippets.out`. Si snippets empieza a recortar su stream
+  (`XTRIM` / `MAXLEN`), eso deja de alcanzar: hará falta un backfill explícito (por ejemplo, que
+  snippets republique un `snippet-saved` por snippet). No está construido.
+
+## Crear la aplicación M2M en Auth0
+
+La búsqueda de usuarios necesita credenciales propias. Una vez por tenant:
+
+1. En el dashboard de Auth0: **Applications → Applications → Create Application**, tipo
+   **Machine to Machine Applications**. Nombre sugerido: `permissions-service`.
+2. Elegir la API **Auth0 Management API** y darle **solo** el permiso `read:users`.
+3. En la pestaña **Settings** de la aplicación están el **Domain**, el **Client ID** y el **Client
+   Secret**:
+   - `AUTH0_MANAGEMENT_URL` = `https://` + Domain (sin `/` final).
+   - `AUTH0_MANAGEMENT_CLIENT_ID` y `AUTH0_MANAGEMENT_CLIENT_SECRET`.
+   - `AUTH0_MANAGEMENT_AUDIENCE` solo hace falta si el tenant usa un dominio propio: es el
+     identifier de la Management API (`https://<tenant>.us.auth0.com/api/v2/`), en **Applications →
+     APIs → Auth0 Management API**.
+4. El secret va al `.env` local (que git ignora) y a los secretos del ambiente. Nunca al repo.
+
+Con la cuenta gratuita, Auth0 limita los tokens M2M por mes: por eso el servicio pide uno solo y lo
+reusa hasta que está por vencer.
+
 ## Correr local
 
 ```bash
@@ -368,6 +407,50 @@ docker compose up --build
 Para conseguir un token y probar con `curl`, seguí el README de
 [auth0-integration](https://github.com/austral-ingsis/auth0-integration#how-to-use) (Auth0 CLI:
 `auth0 test token`).
+
+### Probar el flujo completo con `curl`
+
+Con `docker compose up --build` andando y un token de usuario en `TOKEN` (su `sub` es el dueño):
+
+```bash
+# 1. Buscar con quién compartir: devuelve {page, page_size, count, users}, sin quien llama
+curl -s -H "Authorization: Bearer $TOKEN" "localhost:8080/users?name=be&page=0&page_size=5"
+
+# 2. Simular que snippets creó un snippet (en la plataforma lo publica snippets)
+SNIPPET=$(uuidgen | tr 'A-Z' 'a-z')
+OWNER=<el sub del token, por ejemplo auth0|abc>
+docker compose exec redis redis-cli XADD snippets.out '*' \
+  id "$(uuidgen)" type snippet-saved correlationId prueba-1 \
+  payload "{\"snippetId\":\"$SNIPPET\",\"ownerId\":\"$OWNER\"}"
+
+# 3. Compartir: 201 la primera vez, 200 las siguientes
+curl -s -w ' %{http_code}\n' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"snippetId\":\"$SNIPPET\",\"userId\":\"<id de un usuario del paso 1>\"}" \
+  localhost:8080/shares
+
+# 4. Ver el access-granted que lee snippets
+docker compose exec redis redis-cli XRANGE permissions.out - +
+```
+
+En los logs del contenedor quedan `owner registered`, `share granted` y `users searched in Auth0`,
+cada línea con su correlation id y el usuario que llamó.
+
+## Logs
+
+El correlation id y el usuario (`sub`) ya están en cada línea: el mensaje cuenta solo qué pasó.
+Nunca hay tokens, secretos, emails ni lo que el usuario escribió en la búsqueda.
+
+| Línea | Cuándo |
+|---|---|
+| `owner registered, snippetId=…` | Llegó el primer `snippet-saved` de un snippet |
+| `snippet deleted, snippetId=…, grantsRemoved=…` | Llegó `snippet-deleted`: tombstone y grants borrados |
+| `snippet-saved with another owner ignored …` (error) | Un `snippet-saved` quiso cambiar el dueño |
+| `share granted, snippetId=…, sharedWith=…` | Grant nuevo y `access-granted` al outbox |
+| `share already granted, snippetId=…, sharedWith=…` | Compartir repetido (`200`) |
+| `waited for owner registration, snippetId=…, waitedMs=…, registered=…` | La espera de read-your-writes |
+| `users searched in Auth0, page=…, pageSize=…, count=…` | Búsqueda que fue a Auth0 (las cacheadas no) |
+| `Auth0 management token obtained, expiresInSeconds=…` | Token M2M nuevo (uno por día, normalmente) |
+| `Downstream service failure` (error) | Auth0 falló: el request respondió `502` |
 
 ## Variables de entorno
 

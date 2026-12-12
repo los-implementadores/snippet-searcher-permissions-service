@@ -6,6 +6,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.snippetsearcher.permissions.core.shared.BadRequestException;
 import org.snippetsearcher.permissions.core.shared.DownstreamServiceException;
 import org.snippetsearcher.permissions.core.users.DirectoryUser;
@@ -29,6 +31,8 @@ import org.springframework.web.client.RestClientResponseException;
  * </ul>
  */
 class Auth0UserDirectory implements UserDirectory {
+
+  private static final Logger LOGGER = LoggerFactory.getLogger(Auth0UserDirectory.class);
 
   /** Auth0 doesn't page past the first 1000 matches. */
   static final int MAX_RESULTS = 1000;
@@ -93,6 +97,12 @@ class Auth0UserDirectory implements UserDirectory {
       if (response == null) {
         throw new DownstreamServiceException("Auth0 answered the user search without a body", null);
       }
+      // Without what was typed: it is user input, and the line only says what happened.
+      LOGGER.info(
+          "users searched in Auth0, page={}, pageSize={}, count={}",
+          search.page(),
+          search.pageSize(),
+          response.total());
       return new UserPage(
           response.total(),
           response.users().stream()

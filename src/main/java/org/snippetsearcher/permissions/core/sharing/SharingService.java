@@ -117,9 +117,10 @@ public class SharingService {
     boolean created = store.insertGrant(snippetId, userId, callerId, now());
     if (created) {
       events.publish(AccessGranted.TYPE, new AccessGranted(snippetId, userId));
-      LOGGER.info("share granted, snippetId={}", snippetId);
+      // The caller is already in the line (MDC userId); sharedWith is the other user's sub.
+      LOGGER.info("share granted, snippetId={}, sharedWith={}", snippetId, userId);
     } else {
-      LOGGER.info("share already granted, snippetId={}", snippetId);
+      LOGGER.info("share already granted, snippetId={}, sharedWith={}", snippetId, userId);
     }
     return new ShareResult(store.findGrant(snippetId, userId), created);
   }
