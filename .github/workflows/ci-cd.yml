@@ -1,7 +1,9 @@
 name: CI/CD
 
-# A PR to dev or main is verified. A push to dev or main is verified and its image is published to
-# GHCR: dev -> :dev, main -> :prod, plus an immutable :<env>-<sha> tag to roll back to.
+# Build once, deploy many. A PR to dev or main is verified. A push to dev is verified and its image
+# is published to GHCR as :dev and :dev-<sha>. A push to main compiles nothing: promote finds the
+# dev commit with exactly the same code and tags that same image (same digest) as :prod and
+# :prod-<sha>. The tags with a sha never change: they are there to roll back to.
 on:
   push:
     branches: [dev, main]
@@ -17,6 +19,8 @@ concurrency:
 jobs:
   verify:
     name: Build & Test
+    # main is not compiled again: see promote.
+    if: github.event_name == 'pull_request' || github.ref_name == 'dev'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -81,7 +85,7 @@ jobs:
     name: Publish image
     needs: verify
     # The template repository itself has nothing to deploy.
-    if: github.event_name == 'push' && !github.event.repository.is_template
+    if: github.event_name == 'push' && github.ref_name == 'dev' && !github.event.repository.is_template
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -97,16 +101,11 @@ jobs:
           name: app
           path: app-build
 
-      - name: Image tags for the branch
+      - name: Image tags
         id: image
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          case "$GITHUB_REF_NAME" in
-            main) environment=prod ;;
-            dev) environment=dev ;;
-            *) echo "::error::No environment for branch $GITHUB_REF_NAME"; exit 1 ;;
-          esac
-          echo "tags=$image:$environment,$image:$environment-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "tags=$image:dev,$image:dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -131,3 +130,71 @@ jobs:
           build-contexts: app=app-build
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  promote:
+    name: Promote to prod
+    # main compiles nothing: it gets the image that dev already built, tested and ran.
+    if: github.event_name == 'push' && github.ref_name == 'main' && !github.event.repository.is_template
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # dev's history too, to find the commit with the same code.
+          fetch-depth: 0
+
+      - name: Find the dev commit with the same code
+        id: source
+        # The same tree, not the same commit: a release merge (or squash) has its own SHA, but coming
+        # from dev it has exactly the code of a dev commit. A fix pushed straight to main has none.
+        run: |
+          git fetch --quiet origin dev
+          tree=$(git rev-parse 'HEAD^{tree}')
+          source=$(git log origin/dev --format='%H %T' | awk -v tree="$tree" '$2 == tree { print $1; exit }')
+          if [ -z "$source" ]; then
+            echo "::error::No commit in dev has the code of main. Releases go dev -> main; a fix lands in dev first."
+            exit 1
+          fi
+          echo "main ${GITHUB_SHA::7} has the code of dev ${source::7}"
+          echo "sha=$source" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the dev image as prod
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          source="$image:dev-${SOURCE_SHA::7}"
+          # Right after a release merge, the dev run of that commit may still be publishing.
+          for attempt in $(seq 1 45); do
+            docker buildx imagetools inspect "$source" > /dev/null 2>&1 && break
+            if [ "$attempt" -eq 45 ]; then
+              echo "::error::$source doesn't exist. Did the dev run of ${SOURCE_SHA::7} pass?"
+              exit 1
+            fi
+            sleep 20
+          done
+          # With a single source, imagetools copies its index as it is: no pull, no build.
+          docker buildx imagetools create --tag "$image:prod" --tag "$image:prod-${GITHUB_SHA::7}" "$source"
+          expected=$(docker buildx imagetools inspect --raw "$source" | sha256sum | cut -d' ' -f1)
+          for tag in prod "prod-${GITHUB_SHA::7}"; do
+            actual=$(docker buildx imagetools inspect --raw "$image:$tag" | sha256sum | cut -d' ' -f1)
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::$image:$tag is not the image $source"
+              exit 1
+            fi
+          done
+          echo "$image:prod and :prod-${GITHUB_SHA::7} = $source (sha256:$expected)"
