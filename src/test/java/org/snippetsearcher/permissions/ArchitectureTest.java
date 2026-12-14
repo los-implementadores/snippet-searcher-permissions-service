@@ -25,11 +25,8 @@ import org.springframework.data.repository.Repository;
  * because} why it exists, so a failing build explains itself. The README ("Arquitectura") lists
  * them too.
  *
- * <p>The service starts with no features, controllers or message handlers, so some rules have
- * nothing to check yet. ArchUnit fails a rule whose {@code that()} matches no class, to catch a
- * typo in a package name. Those rules say {@code allowEmptyShould(true)}: they have to pass today
- * and start biting as soon as the first feature, controller or handler shows up. Once the service
- * has them, switch them back to {@code allowEmptyShould(false)}, as printscript does.
+ * <p>ArchUnit fails a rule whose {@code that()} matches no class, to catch a typo in a package
+ * name. Every rule says {@code allowEmptyShould(false)}, as printscript does.
  */
 @AnalyzeClasses(
     packagesOf = Application.class,
@@ -40,19 +37,29 @@ class ArchitectureTest {
 
   /**
    * Domain features ({@code feature/}): each one is entered by HTTP ({@code api/}), by events
-   * ({@code messaging/}), or both. None yet.
+   * ({@code messaging/}), or both. {@code ownership}: learns who owns each snippet from the
+   * snippets service's events. {@code sharing}: {@code POST /shares}, with the read-your-writes
+   * wait. {@code users}: {@code GET /users}, the search to pick who to share with.
    */
-  private static final List<String> FEATURES = List.of();
+  private static final List<String> FEATURES =
+      List.of("feature.ownership", "feature.sharing", "feature.users");
 
-  /** Modules the features build on ({@code core/}). */
-  private static final List<String> CORE = List.of("core.shared");
+  /**
+   * Modules the features build on ({@code core/}). {@code users} is only a port: the users live in
+   * Auth0.
+   */
+  private static final List<String> CORE = List.of("core.sharing", "core.users", "core.shared");
 
   /**
    * Cross-cutting infrastructure that comes from the template. Adapters to other services or third
    * parties (behind a port in {@code core/}) go here too, each in its own package.
    */
   private static final List<String> INFRASTRUCTURE =
-      List.of("infrastructure.auth", "infrastructure.observability", "infrastructure.http");
+      List.of(
+          "infrastructure.auth",
+          "infrastructure.observability",
+          "infrastructure.http",
+          "infrastructure.auth0");
 
   /**
    * Redis Streams plumbing ({@code messaging/}): the consumer, the dispatcher and the outbox.
@@ -68,11 +75,35 @@ class ArchitectureTest {
           .matching(ROOT + ".feature.(*)..")
           .should()
           .notDependOnEachOther()
-          .allowEmptyShould(true)
+          .allowEmptyShould(false)
           .as("features should not depend on each other")
           .because(
               "each feature can change or be removed without touching the others; what they share"
                   + " goes to core/");
+
+  @ArchTest
+  static final ArchRule ONLY_SHARING_TOUCHES_ITS_TABLES =
+      noClasses()
+          .that()
+          .resideOutsideOfPackage(module("core.sharing"))
+          .should()
+          .dependOnClassesThat()
+          .haveFullyQualifiedName(ROOT + ".core.sharing.SharingStore")
+          .because(
+              "core/sharing/ owns snippet_owner and snippet_grant: the rules of who can read what"
+                  + " live in SharingService, and everyone else goes through it");
+
+  @ArchTest
+  static final ArchRule ONLY_THE_ADAPTER_KNOWS_AUTH0 =
+      noClasses()
+          .that()
+          .resideOutsideOfPackage(module("infrastructure.auth0"))
+          .should()
+          .dependOnClassesThat()
+          .resideInAPackage(module("infrastructure.auth0"))
+          .because(
+              "the user search goes through the UserDirectory port in core/users/: Auth0's"
+                  + " Management API, its token and its caches stay in infrastructure/auth0/");
 
   @ArchTest
   static final ArchRule CONTROLLERS_DO_NOT_USE_REPOSITORIES =
@@ -83,7 +114,7 @@ class ArchitectureTest {
           .dependOnClassesThat(
               assignableTo(Repository.class)
                   .or(annotatedWith(org.springframework.stereotype.Repository.class)))
-          .allowEmptyShould(true)
+          .allowEmptyShould(false)
           .because(
               "a controller only translates HTTP; persistence goes through a service, where the"
                   + " business rules and transactions live");
@@ -120,7 +151,7 @@ class ArchitectureTest {
           .that()
           .implement(MessageHandler.class)
           .should(notDependOnRepositoriesOfOtherModules())
-          .allowEmptyShould(true)
+          .allowEmptyShould(false)
           .because(
               "a message handler, like a controller, is an entry point: it uses the domain"
                   + " services of other modules, which own their tables and transactions");

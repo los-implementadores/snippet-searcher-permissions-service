@@ -78,7 +78,7 @@ class RedisStreamsTest {
 
   @Test
   void ignoresTypesWithoutHandler() {
-    String messageId = send("snippet-deleted", "{\"snippetId\":\"s1\",\"ownerId\":\"auth0|ana\"}");
+    String messageId = send("snippet-needs-lint", "{\"snippetId\":\"s1\"}");
 
     awaitAcknowledgedWithoutDeadLetter(messageId);
   }
