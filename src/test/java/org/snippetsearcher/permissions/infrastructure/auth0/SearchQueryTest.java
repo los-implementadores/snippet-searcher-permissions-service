@@ -9,13 +9,37 @@ class SearchQueryTest {
 
   @Test
   void searchesByPrefixAndLeavesTheCallerOut() {
-    assertThat(SearchQuery.of("ana", "auth0|caller"))
+    assertThat(SearchQuery.of("ana", "auth0|caller", List.of()))
         .isEqualTo("name:ana* AND NOT user_id:\"auth0|caller\"");
   }
 
   @Test
   void anEmptyNameOnlyLeavesTheCallerOut() {
-    assertThat(SearchQuery.of("", "auth0|caller")).isEqualTo("NOT user_id:\"auth0|caller\"");
+    assertThat(SearchQuery.of("", "auth0|caller", List.of()))
+        .isEqualTo("NOT user_id:\"auth0|caller\"");
+  }
+
+  @Test
+  void keepsOnlyTheUsersOfTheEnvironmentsConnection() {
+    assertThat(SearchQuery.of("ana", "auth0|caller", List.of("snippet-searcher-prod")))
+        .isEqualTo(
+            "name:ana* AND NOT user_id:\"auth0|caller\""
+                + " AND (identities.connection:\"snippet-searcher-prod\")");
+  }
+
+  @Test
+  void acceptsAUserOfAnyOfSeveralConnections() {
+    assertThat(
+            SearchQuery.of("", "x", List.of("Username-Password-Authentication", "google-oauth2")))
+        .isEqualTo(
+            "NOT user_id:\"x\" AND (identities.connection:\"Username-Password-Authentication\""
+                + " OR identities.connection:\"google-oauth2\")");
+  }
+
+  @Test
+  void quotesTheConnectionsSafely() {
+    assertThat(SearchQuery.of("", "x", List.of("odd\"name")))
+        .endsWith("(identities.connection:\"odd\\\"name\")");
   }
 
   @Test
@@ -26,7 +50,7 @@ class SearchQueryTest {
 
   @Test
   void keepsSpacesInsideThePrefix() {
-    assertThat(SearchQuery.of("ana\tp", "x")).startsWith("name:ana\\ p* AND");
+    assertThat(SearchQuery.of("ana\tp", "x", List.of())).startsWith("name:ana\\ p* AND");
   }
 
   @Test
@@ -36,7 +60,8 @@ class SearchQueryTest {
 
   @Test
   void quotesTheCallerSafely() {
-    assertThat(SearchQuery.of("", "odd\"id\\")).isEqualTo("NOT user_id:\"odd\\\"id\\\\\"");
+    assertThat(SearchQuery.of("", "odd\"id\\", List.of()))
+        .isEqualTo("NOT user_id:\"odd\\\"id\\\\\"");
   }
 
   @Test
