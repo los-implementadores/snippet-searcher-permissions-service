@@ -15,7 +15,9 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param clientSecret the M2M application's client secret
  * @param audience the Management API's identifier: {@code https://<tenant>.us.auth0.com/api/v2/}
  * @param tokenRenewalMargin how long before it expires the token is renewed
- * @param searchCacheTtl how long a search's answer is reused
+ * @param searchCacheTtl how long a search's answer is reused, and how soon an id that wasn't found
+ *     is asked again
+ * @param nameCacheTtl how long a user's name, looked up by id, is reused
  */
 @ConfigurationProperties("auth0.management")
 public record Auth0Properties(
@@ -24,4 +26,5 @@ public record Auth0Properties(
     String clientSecret,
     String audience,
     @DefaultValue("5m") Duration tokenRenewalMargin,
-    @DefaultValue("30s") Duration searchCacheTtl) {}
+    @DefaultValue("30s") Duration searchCacheTtl,
+    @DefaultValue("10m") Duration nameCacheTtl) {}
