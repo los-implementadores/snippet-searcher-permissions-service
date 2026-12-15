@@ -21,6 +21,12 @@ public class UserMdcFilter extends OncePerRequestFilter {
 
   public static final String MDC_KEY = "userId";
 
+  /**
+   * The same id, kept on the request for {@link RequestLogFilter}: it writes its line once the
+   * security chain has returned, when this filter has already taken the id out of the log context.
+   */
+  static final String REQUEST_ATTRIBUTE = UserMdcFilter.class.getName() + "." + MDC_KEY;
+
   @Override
   protected void doFilterInternal(
       HttpServletRequest request, HttpServletResponse response, FilterChain chain)
@@ -28,6 +34,7 @@ public class UserMdcFilter extends OncePerRequestFilter {
     Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
     if (authentication instanceof JwtAuthenticationToken jwtAuthentication) {
       MDC.put(MDC_KEY, jwtAuthentication.getName());
+      request.setAttribute(REQUEST_ATTRIBUTE, jwtAuthentication.getName());
     }
     try {
       chain.doFilter(request, response);
