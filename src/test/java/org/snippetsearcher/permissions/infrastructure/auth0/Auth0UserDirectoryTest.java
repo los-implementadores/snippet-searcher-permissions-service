@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,6 +29,11 @@ class Auth0UserDirectoryTest {
 
   @BeforeEach
   void setUp() {
+    directory = directoryFor(List.of());
+  }
+
+  /** The adapter for an environment whose users are in these connections (none: any). */
+  private Auth0UserDirectory directoryFor(List<String> connections) {
     Auth0Properties properties =
         new Auth0Properties(
             auth0.url(),
@@ -36,11 +42,11 @@ class Auth0UserDirectoryTest {
             "https://tenant.test/api/v2/",
             Duration.ofMinutes(5),
             Duration.ofSeconds(30),
-            Duration.ofMinutes(10));
+            Duration.ofMinutes(10),
+            connections);
     RestClient client = RestClient.builder().baseUrl(auth0.url().toString()).build();
-    directory =
-        new Auth0UserDirectory(
-            client, new ManagementTokens(client, properties, clock), properties, clock);
+    return new Auth0UserDirectory(
+        client, new ManagementTokens(client, properties, clock), properties, clock);
   }
 
   @AfterEach
@@ -66,6 +72,16 @@ class Auth0UserDirectoryTest {
     // Encoded strictly: Auth0 decodes it before searching.
     assertThat(auth0.rawQueries().getFirst())
         .contains("q=name%3Aana%5C%20p%2A%20AND%20NOT%20user_id%3A%22auth0%7Ccaller%22");
+  }
+
+  @Test
+  void searchesOnlyTheUsersOfTheEnvironmentsConnections() {
+    directoryFor(List.of("snippet-searcher-prod")).search("ana", CALLER, 0, 10);
+
+    assertThat(auth0.searches().getFirst().get("q"))
+        .isEqualTo(
+            "name:ana* AND NOT user_id:\"auth0|caller\""
+                + " AND (identities.connection:\"snippet-searcher-prod\")");
   }
 
   @Test

@@ -36,7 +36,8 @@ class Auth0UserLookupTest {
             "https://tenant.test/api/v2/",
             Duration.ofMinutes(5),
             Duration.ofSeconds(30),
-            Duration.ofMinutes(10));
+            Duration.ofMinutes(10),
+            List.of());
     RestClient client = RestClient.builder().baseUrl(auth0.url().toString()).build();
     directory =
         new Auth0UserDirectory(
