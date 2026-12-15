@@ -9,15 +9,17 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import java.util.HashMap;
-import java.util.Map;
+import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
@@ -56,13 +58,13 @@ class RequestLogFilterTest {
                   .matches("GET /test/log-context -> 200 \\(\\d+ ms\\)");
               assertThat(line.getMDCPropertyMap())
                   .containsEntry(UserMdcFilter.MDC_KEY, "auth0|ana");
-              assertThat(fields(line))
+              assertThat(line.getMDCPropertyMap())
                   .containsEntry("method", "GET")
                   .containsEntry("path", "/test/log-context")
                   .containsEntry("route", "/test/log-context")
-                  .containsEntry("status", 200)
+                  .containsEntry("status", "200")
                   .hasEntrySatisfying(
-                      "durationMs", duration -> assertThat(duration).isInstanceOf(Long.class));
+                      "durationMs", duration -> assertThat(duration).matches("\\d+"));
             });
   }
 
@@ -75,14 +77,34 @@ class RequestLogFilterTest {
         .satisfies(
             line -> {
               assertThat(line.getLevel()).isEqualTo(Level.WARN);
-              assertThat(fields(line)).containsEntry("status", 401).doesNotContainKey("route");
+              assertThat(line.getMDCPropertyMap())
+                  .containsEntry("status", "401")
+                  .doesNotContainKey("route");
             });
   }
 
-  private static Map<String, Object> fields(ILoggingEvent line) {
-    Map<String, Object> fields = new HashMap<>();
-    line.getKeyValuePairs().forEach(pair -> fields.put(pair.key, pair.value));
-    return fields;
+  /** The New Relic agent forwards the log context, and drops SLF4J key-value pairs. */
+  @Test
+  void putsTheFieldsInTheLogContextOnlyForItsLine() throws Exception {
+    new RequestLogFilter()
+        .doFilter(
+            new MockHttpServletRequest("DELETE", "/whatever"),
+            new MockHttpServletResponse(),
+            (request, response) -> ((HttpServletResponse) response).setStatus(204));
+
+    assertThat(logged.list)
+        .singleElement()
+        .satisfies(
+            line -> {
+              assertThat(line.getKeyValuePairs()).isNullOrEmpty();
+              assertThat(line.getMDCPropertyMap())
+                  .containsEntry("method", "DELETE")
+                  .containsEntry("path", "/whatever")
+                  .containsEntry("status", "204")
+                  .containsKey("durationMs");
+            });
+    assertThat(MDC.get("status")).isNull();
+    assertThat(MDC.get("durationMs")).isNull();
   }
 
   /**

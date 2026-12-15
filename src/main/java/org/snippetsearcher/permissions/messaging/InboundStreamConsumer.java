@@ -178,32 +178,29 @@ public class InboundStreamConsumer {
       dispatcher.dispatch(message);
       acknowledge(record);
     } catch (UnprocessableMessageException e) {
-      LOGGER
-          .atError()
-          .addKeyValue("outcome", "dead-letter")
-          .addKeyValue("durationMs", millisSince(start))
-          .log("{} {} cannot be processed: {}", message.type(), message.id(), e.getMessage());
+      MessageOutcome.log(
+          MessageOutcome.DEAD_LETTER,
+          start,
+          () ->
+              LOGGER.error(
+                  "{} {} cannot be processed: {}", message.type(), message.id(), e.getMessage()));
       deadLetter(record, e.getMessage());
     } catch (RuntimeException e) {
-      LOGGER
-          .atWarn()
-          .addKeyValue("outcome", "retry")
-          .addKeyValue("durationMs", millisSince(start))
-          .setCause(e)
-          .log(
-              "{} {} failed and will be retried in {}",
-              message.type(),
-              message.id(),
-              properties.retryAfter());
+      MessageOutcome.log(
+          MessageOutcome.RETRY,
+          start,
+          () ->
+              LOGGER.warn(
+                  "{} {} failed and will be retried in {}",
+                  message.type(),
+                  message.id(),
+                  properties.retryAfter(),
+                  e));
     } finally {
       MDC.remove(MESSAGE_ID);
       MDC.remove(MESSAGE_TYPE);
       MDC.remove(STREAM);
     }
-  }
-
-  private static long millisSince(long start) {
-    return (System.nanoTime() - start) / 1_000_000;
   }
 
   private void deadLetter(String stream, RecordId id, String reason) {

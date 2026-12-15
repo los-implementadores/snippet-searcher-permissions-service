@@ -100,11 +100,10 @@ public class MessageDispatcher {
         "INSERT INTO processed_message (message_id, processed_at) VALUES (?, ?)",
         message.id(),
         OffsetDateTime.now(ZoneOffset.UTC));
-    LOGGER
-        .atInfo()
-        .addKeyValue("outcome", "handled")
-        .addKeyValue("durationMs", (System.nanoTime() - start) / 1_000_000)
-        .log("Handled {} {}", message.type(), message.id());
+    MessageOutcome.log(
+        MessageOutcome.HANDLED,
+        start,
+        () -> LOGGER.info("Handled {} {}", message.type(), message.id()));
   }
 
   /**
