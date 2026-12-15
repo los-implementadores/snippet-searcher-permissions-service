@@ -2,7 +2,10 @@ package org.snippetsearcher.permissions.feature.users.api;
 
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
+import java.util.LinkedHashSet;
+import java.util.List;
 import org.snippetsearcher.permissions.core.users.UserDirectory;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -21,11 +24,16 @@ import org.springframework.web.bind.annotation.RestController;
  *   <li>The caller is never in the results. Only {@code id} and {@code name} come back.
  *   <li>502 if Auth0 fails or rate-limits the search.
  * </ul>
+ *
+ * <p>{@code GET /api/permissions/users/lookup?id=<sub>&id=<sub>} gives the names of those users,
+ * the caller included: the UI shows them as the snippets' authors instead of a {@code sub}. From 1
+ * to 50 ids; the unknown ones are left out. It shows nothing the search doesn't.
  */
 @RestController
 class UserController {
 
   static final int MAX_PAGE_SIZE = 50;
+  static final int MAX_LOOKUP_IDS = 50;
 
   private final UserDirectory directory;
 
@@ -42,5 +50,12 @@ class UserController {
           int pageSize) {
     return UsersResponse.of(
         page, pageSize, directory.search(name.strip(), jwt.getSubject(), page, pageSize));
+  }
+
+  @GetMapping("/users/lookup")
+  UserLookupResponse lookup(
+      @RequestParam("id") @Size(min = 1, max = MAX_LOOKUP_IDS)
+          List<@NotBlank @Size(max = 256) String> ids) {
+    return UserLookupResponse.of(directory.findByIds(new LinkedHashSet<>(ids)));
   }
 }

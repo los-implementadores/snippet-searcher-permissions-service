@@ -2,6 +2,7 @@ package org.snippetsearcher.permissions.infrastructure.auth0;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class SearchQueryTest {
@@ -41,5 +42,11 @@ class SearchQueryTest {
   @Test
   void keepsAccentsAndOtherLetters() {
     assertThat(SearchQuery.escaped("Pérez Ñ")).isEqualTo("Pérez\\ Ñ");
+  }
+
+  @Test
+  void looksUpExactlyTheseIdsQuoted() {
+    assertThat(SearchQuery.ofIds(List.of("auth0|ana", "odd\"id")))
+        .isEqualTo("user_id:\"auth0|ana\" OR user_id:\"odd\\\"id\"");
   }
 }

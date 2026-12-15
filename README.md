@@ -54,7 +54,7 @@ org.snippetsearcher.permissions
 │   ├── sharing/             ShareRequests: compartir con la espera de read-your-writes
 │   │   └── api/             ShareController (POST /shares), request y response
 │   └── users/
-│       └── api/             UserController (GET /users): buscar con quién compartir
+│       └── api/             UserController (GET /users, /users/lookup): buscar con quién compartir y nombrar a los autores
 ├── core/                    lo que usan las features
 │   ├── sharing/             quién es dueño de cada snippet y con quién se compartió (SharingService)
 │   ├── users/               UserDirectory: el puerto para buscar usuarios (viven en Auth0)
@@ -125,6 +125,26 @@ GET /users?name=an&page=0&page_size=5
   recién creado o renombrado puede tardar eso, más lo que tarde el índice de Auth0, en aparecer.
   Ver [Auth0](#auth0).
 
+### `GET /users/lookup?id=<sub>&id=<sub>`
+
+Los nombres de esos usuarios: la UI los muestra como autor de cada snippet en vez del `sub`.
+
+```http
+GET /users/lookup?id=auth0|abc&id=google-oauth2|123
+
+200 OK
+{"users": [{"id": "auth0|abc", "name": "ana@example.com"}, {"id": "google-oauth2|123", "name": "Beto Gómez"}]}
+```
+
+- De 1 a 50 ids (`id` repetido); los repetidos cuentan una vez. Sin ids, más de 50 o uno vacío: `400`.
+- **Incluye a quien llama**, a diferencia de la búsqueda: sus propios snippets también llevan autor.
+- Un id que no es un usuario no aparece: la UI muestra el `sub` en su lugar.
+- Solo `id` y `name`, lo mismo que la búsqueda: no muestra nada que la búsqueda no muestre.
+- Una sola búsqueda en Auth0 por request, solo con los ids que no están en cache. Cada nombre se
+  guarda 10 min (`USERS_NAME_CACHE_TTL`). Un id no encontrado se vuelve a pedir a los 30 s: el índice
+  de Auth0 tarda en ver a un usuario recién registrado.
+- **502** si Auth0 falla, como la búsqueda.
+
 ### `POST /shares`
 
 Comparte un snippet para lectura (US 7). Solo el dueño puede compartir.
@@ -170,6 +190,8 @@ La búsqueda de usuarios usa la **Management API** de Auth0 (`GET /api/v2/users`
   de la respuesta (24 h por defecto) menos `AUTH0_MANAGEMENT_TOKEN_RENEWAL_MARGIN` (5 min). Si Auth0
   rechaza el token (`401`), se descarta y la próxima búsqueda pide otro.
 - **Búsquedas cacheadas** 30 s por texto, usuario que llama y página. La UI además hace debounce.
+- **Nombres cacheados** 10 min por usuario (`/users/lookup`). Así, recargar la lista de snippets no
+  llega a Auth0. Sus ids van en una sola query: `user_id:"<a>" OR user_id:"<b>"`.
 - **Query** (`search_engine=v3`, `include_totals=true`, `fields=user_id,name`,
   `include_fields=true`, `page`, `per_page`):
   - `q=name:<texto>* AND NOT user_id:"<sub de quien llama>"`. Sin texto, solo

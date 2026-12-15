@@ -133,4 +133,63 @@ class UserControllerTest {
   private static MockHttpServletRequestBuilder search(String query) {
     return get("/users" + query).with(jwt().jwt(token -> token.subject(CALLER)));
   }
+
+  @Test
+  void looksUpNamesByIdTheCallerIncluded() throws Exception {
+    String ana = "auth0|ana-" + searches;
+    AUTH0.answerSearches(
+        200,
+        """
+        {"total":2,"users":[
+          {"user_id":"%s","name":"Me"},
+          {"user_id":"%s","name":"ana@example.com"}]}
+        """
+            .formatted(CALLER + searches, ana));
+
+    mvc.perform(lookup(CALLER + searches, ana, ana))
+        .andExpect(status().isOk())
+        .andExpect(
+            content()
+                .json(
+                    """
+                    {"users":[{"id":"%s","name":"Me"},{"id":"%s","name":"ana@example.com"}]}
+                    """
+                        .formatted(CALLER + searches, ana),
+                    true));
+    assertThat(AUTH0.searches().getFirst())
+        .containsEntry("q", "user_id:\"" + CALLER + searches + "\" OR user_id:\"" + ana + "\"")
+        .containsEntry("per_page", "2");
+  }
+
+  @Test
+  void aLookupNeedsFrom1To50Ids() throws Exception {
+    mvc.perform(get("/users/lookup").with(jwt().jwt(token -> token.subject(CALLER))))
+        .andExpect(status().isBadRequest())
+        .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+    String[] tooMany = new String[UserController.MAX_LOOKUP_IDS + 1];
+    for (int i = 0; i < tooMany.length; i++) {
+      tooMany[i] = "auth0|user-" + i;
+    }
+    mvc.perform(lookup(tooMany)).andExpect(status().isBadRequest());
+    mvc.perform(lookup(" ")).andExpect(status().isBadRequest());
+    assertThat(AUTH0.searches()).isEmpty();
+  }
+
+  @Test
+  void aFailingAuth0LookupIsABadGateway() throws Exception {
+    AUTH0.answerSearches(503, "{}");
+    mvc.perform(lookup("auth0|down-" + searches))
+        .andExpect(status().isBadGateway())
+        .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+  }
+
+  @Test
+  void aLookupNeedsAToken() throws Exception {
+    mvc.perform(get("/users/lookup").param("id", "auth0|ana")).andExpect(status().isUnauthorized());
+    assertThat(AUTH0.searches()).isEmpty();
+  }
+
+  private static MockHttpServletRequestBuilder lookup(String... ids) {
+    return get("/users/lookup").param("id", ids).with(jwt().jwt(token -> token.subject(CALLER)));
+  }
 }

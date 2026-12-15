@@ -1,6 +1,8 @@
 package org.snippetsearcher.permissions.infrastructure.auth0;
 
+import java.util.Collection;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * The {@code q} of a user search, in the Lucene syntax of Auth0's search engine v3. What the user
@@ -35,6 +37,13 @@ final class SearchQuery {
     String exclusion = "NOT user_id:\"" + quoted(excludedUserId) + "\"";
     String prefix = escaped(name);
     return prefix.isEmpty() ? exclusion : "name:" + prefix + "* AND " + exclusion;
+  }
+
+  /** Exactly these users: {@code user_id:"<a>" OR user_id:"<b>"}. */
+  static String ofIds(Collection<String> ids) {
+    return ids.stream()
+        .map(id -> "user_id:\"" + quoted(id) + "\"")
+        .collect(Collectors.joining(" OR "));
   }
 
   /** Escapes every special character with a backslash; whitespace counts as a space. */
