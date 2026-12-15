@@ -90,6 +90,7 @@ public class MessageDispatcher {
       return;
     }
     LOGGER.info("Handling {} {}", message.type(), message.id());
+    long start = System.nanoTime();
     // Every payload is read and validated before any handler runs: an invalid one goes to the dead
     // letter stream without the others having called anything outside the transaction.
     List<Runnable> handling =
@@ -99,6 +100,11 @@ public class MessageDispatcher {
         "INSERT INTO processed_message (message_id, processed_at) VALUES (?, ?)",
         message.id(),
         OffsetDateTime.now(ZoneOffset.UTC));
+    LOGGER
+        .atInfo()
+        .addKeyValue("outcome", "handled")
+        .addKeyValue("durationMs", (System.nanoTime() - start) / 1_000_000)
+        .log("Handled {} {}", message.type(), message.id());
   }
 
   /**
