@@ -10,6 +10,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 
 /**
  * Maps domain exceptions to RFC 7807 problem responses ({@code application/problem+json}). Spring
+ *
  * MVC's own errors (validation, malformed body, unknown path) come out in the same format.
  */
 @RestControllerAdvice
