@@ -79,6 +79,9 @@ auth0:
     token-renewal-margin: ${AUTH0_MANAGEMENT_TOKEN_RENEWAL_MARGIN:5m}
     search-cache-ttl: ${USERS_SEARCH_CACHE_TTL:30s}
     name-cache-ttl: ${USERS_NAME_CACHE_TTL:10m}
+    # The connections of this environment's users, comma separated: the search lists only them.
+    # Empty, every user of the tenant.
+    connections: ${AUTH0_CONNECTIONS:}
 
 cors:
   allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}

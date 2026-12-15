@@ -403,6 +403,9 @@ La búsqueda de usuarios necesita credenciales propias. Una vez por tenant:
      identifier de la Management API (`https://<tenant>.us.auth0.com/api/v2/`), en **Applications →
      APIs → Auth0 Management API**.
 4. El secret va al `.env` local (que git ignora) y a los secretos del ambiente. Nunca al repo.
+5. Dev y prod comparten el tenant, cada uno con sus usuarios en sus propias conexiones (ver
+   `auth0/` en snippet-searcher-infra). `AUTH0_CONNECTIONS` lleva las del ambiente, para que la
+   búsqueda no liste a los usuarios del otro: en prod, `snippet-searcher-prod`.
 
 Con la cuenta gratuita, Auth0 limita los tokens M2M por mes: por eso el servicio pide uno solo y lo
 reusa hasta que está por vencer.
@@ -497,6 +500,7 @@ Nunca hay tokens, secretos, emails ni lo que el usuario escribió en la búsqued
 | `SHARING_OWNER_WAIT_INTERVAL` | `100ms` | Cada cuánto mira la tabla de dueños mientras espera |
 | `AUTH0_MANAGEMENT_URL` | obligatoria | Tenant de Auth0 para la Management API, con `https://` y sin `/` final: `https://<tenant>.us.auth0.com` |
 | `AUTH0_MANAGEMENT_CLIENT_ID` / `AUTH0_MANAGEMENT_CLIENT_SECRET` | obligatorias | La aplicación Machine-to-Machine con `read:users`. El secret nunca va al repo |
+| `AUTH0_CONNECTIONS` | vacía | Conexiones de Auth0 de los usuarios del ambiente, separadas por coma. La búsqueda lista solo a esos: dev y prod comparten el tenant, cada uno con sus usuarios. Vacía, lista a todos los del tenant |
 | `AUTH0_MANAGEMENT_AUDIENCE` | `${AUTH0_MANAGEMENT_URL}/api/v2/` | Identifier de la Management API. Cambia solo si el tenant usa un dominio propio |
 | `AUTH0_MANAGEMENT_TOKEN_RENEWAL_MARGIN` | `5m` | Cuánto antes de que venza se renueva el token |
 | `USERS_SEARCH_CACHE_TTL` | `30s` | Cuánto se reusa la respuesta de una búsqueda |

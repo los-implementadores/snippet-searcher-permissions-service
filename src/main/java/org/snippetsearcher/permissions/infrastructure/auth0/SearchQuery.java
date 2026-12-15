@@ -15,6 +15,8 @@ import java.util.stream.Collectors;
  *       normalized field).
  *   <li>{@code NOT user_id:"<caller>"} takes the caller out in Auth0 itself, so {@code total} and
  *       the pages stay right.
+ *   <li>{@code identities.connection:"<connection>"} keeps only the environment's users: dev and
+ *       prod share the tenant, each with its own connections. No connections, no filter.
  * </ul>
  */
 final class SearchQuery {
@@ -33,10 +35,19 @@ final class SearchQuery {
 
   private SearchQuery() {}
 
-  static String of(String name, String excludedUserId) {
+  static String of(String name, String excludedUserId, Collection<String> connections) {
     String exclusion = "NOT user_id:\"" + quoted(excludedUserId) + "\"";
     String prefix = escaped(name);
-    return prefix.isEmpty() ? exclusion : "name:" + prefix + "* AND " + exclusion;
+    String query = prefix.isEmpty() ? exclusion : "name:" + prefix + "* AND " + exclusion;
+    if (connections.isEmpty()) {
+      return query;
+    }
+    return query
+        + " AND ("
+        + connections.stream()
+            .map(connection -> "identities.connection:\"" + quoted(connection) + "\"")
+            .collect(Collectors.joining(" OR "))
+        + ")";
   }
 
   /** Exactly these users: {@code user_id:"<a>" OR user_id:"<b>"}. */

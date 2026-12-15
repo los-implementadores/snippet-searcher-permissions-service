@@ -28,6 +28,9 @@ import org.springframework.web.client.RestClientResponseException;
  *
  * <ul>
  *   <li>Asks only for {@code user_id} and {@code name}: nothing else of the profile leaves Auth0.
+ *   <li>The search lists only the users of {@code auth0.management.connections}, the environment's:
+ *       dev and prod share the tenant. A lookup by id doesn't filter: its ids are already the
+ *       environment's, the snippets' authors.
  *   <li>Each answer is reused for {@code auth0.management.search-cache-ttl} (30 s), per query,
  *       caller and page. The UI already debounces; this covers the same list loaded again.
  *   <li>A 429 or any other failure is a {@link DownstreamServiceException} (502), without retrying
@@ -117,7 +120,10 @@ class Auth0UserDirectory implements UserDirectory {
 
   private UserPage fetch(Search search) {
     UsersResponse response =
-        query(SearchQuery.of(search.name(), search.excluded()), search.page(), search.pageSize());
+        query(
+            SearchQuery.of(search.name(), search.excluded(), properties.connections()),
+            search.page(),
+            search.pageSize());
     // Without what was typed: it is user input, and the line only says what happened.
     LOGGER.info(
         "users searched in Auth0, page={}, pageSize={}, count={}",
