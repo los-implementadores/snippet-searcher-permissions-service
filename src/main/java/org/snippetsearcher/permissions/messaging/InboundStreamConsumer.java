@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.context.event.EventListener;
@@ -47,6 +48,15 @@ import tools.jackson.databind.ObjectMapper;
 public class InboundStreamConsumer {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(InboundStreamConsumer.class);
+
+  /**
+   * Fields of the message being processed, in the log context: every line written meanwhile (the
+   * handlers' too) carries them, so New Relic can filter by message.
+   */
+  static final String MESSAGE_ID = "messageId";
+
+  static final String MESSAGE_TYPE = "messageType";
+  static final String STREAM = "stream";
   private static final Pattern TYPE_NAME = Pattern.compile("[a-z0-9-]{1,64}");
 
   private final StringRedisTemplate redis;
@@ -160,20 +170,40 @@ public class InboundStreamConsumer {
   }
 
   private void process(MapRecord<String, Object, Object> record, EventMessage message) {
+    long start = System.nanoTime();
+    MDC.put(MESSAGE_ID, message.id());
+    MDC.put(MESSAGE_TYPE, String.valueOf(message.type()));
+    MDC.put(STREAM, record.getStream());
     try {
       dispatcher.dispatch(message);
       acknowledge(record);
     } catch (UnprocessableMessageException e) {
-      LOGGER.error("{} {} cannot be processed: {}", message.type(), message.id(), e.getMessage());
+      LOGGER
+          .atError()
+          .addKeyValue("outcome", "dead-letter")
+          .addKeyValue("durationMs", millisSince(start))
+          .log("{} {} cannot be processed: {}", message.type(), message.id(), e.getMessage());
       deadLetter(record, e.getMessage());
     } catch (RuntimeException e) {
-      LOGGER.warn(
-          "{} {} failed and will be retried in {}",
-          message.type(),
-          message.id(),
-          properties.retryAfter(),
-          e);
+      LOGGER
+          .atWarn()
+          .addKeyValue("outcome", "retry")
+          .addKeyValue("durationMs", millisSince(start))
+          .setCause(e)
+          .log(
+              "{} {} failed and will be retried in {}",
+              message.type(),
+              message.id(),
+              properties.retryAfter());
+    } finally {
+      MDC.remove(MESSAGE_ID);
+      MDC.remove(MESSAGE_TYPE);
+      MDC.remove(STREAM);
     }
+  }
+
+  private static long millisSince(long start) {
+    return (System.nanoTime() - start) / 1_000_000;
   }
 
   private void deadLetter(String stream, RecordId id, String reason) {
